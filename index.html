@@ -1089,6 +1089,10 @@
     let currentInputType = 'pemasukan';
     let trendChartInstance = null;
 
+    // State idempotency & penguncian submit transaksi
+    let isSubmittingTx = false;
+    let pendingTxRequestId = null;
+
     const MONTH_NAMES_ID = [
       'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni',
       'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'
@@ -1105,6 +1109,13 @@
       updateTransactionExtraFields();
       const startBilling = document.getElementById('custMulaiIuran');
       if (startBilling) startBilling.value = `${yyyy}-${mm}`;
+
+      // Reset pendingTxRequestId jika pengguna mengubah isi form transaksi
+      const txForm = document.getElementById('txForm');
+      if (txForm) {
+        txForm.addEventListener('input', () => { pendingTxRequestId = null; });
+        txForm.addEventListener('change', () => { pendingTxRequestId = null; });
+      }
 
       selectInputType('pemasukan');
 
@@ -1303,7 +1314,6 @@
           return;
         }
 
-        // Seluruh kalkulasi dilakukan di browser. Hanya transaksi AKTIF yang masuk laporan.
         ALL_TX = (json.data.transactions || []).filter(t => String(t.status || 'AKTIF').toUpperCase() === 'AKTIF');
         ALL_CUSTOMERS = json.data.customers || [];
         PERIOD_HEADERS = json.data.periodHeaders || [];
@@ -1315,7 +1325,6 @@
         renderDetailTable();
         renderMonthlyRecap();
 
-        // Cegah Chrome mengisi kolom pencarian dengan URL/autofill yang tidak relevan.
         const customerSearch = document.getElementById('custSearch');
         if (customerSearch) customerSearch.value = '';
 
@@ -1362,7 +1371,6 @@
       if (t && t.bulanTagihan && /^\d{4}-\d{2}/.test(String(t.bulanTagihan))) return String(t.bulanTagihan).slice(0,7);
       const ket = String((t && t.keterangan) || '');
 
-      // Membaca format "Tagihan Juli 2026" maupun "PSB Juli 2026" sesuai akad bulan tagihan
       const monthRegex = new RegExp(
         '\\b(?:Tagihan|PSB)\\s+(' + MONTH_NAMES_ID.join('|') + ')\\s+(\\d{4})\\b',
         'i'
@@ -1464,8 +1472,6 @@
     };
     const PROFIT_SHARES = { Mayong: 0.45, Capik: 0.45, Mangil: 0.10 };
 
-    // Mesin hitung tunggal. Kas perusahaan dan talangan pribadi dipisahkan.
-    // Metode Tunai/Transfer hanya kanal pembayaran, bukan perpindahan antar-dompet.
     function calculateFinance(transactions) {
       const result = {
         revenue: 0, expense: 0, capital: 0, profit: 0,
@@ -1504,7 +1510,6 @@
         } else if (kind === 'Setor Kas ke Bendahara') {
           addCash(w, -n); addCash('Bendahara Utama (Mayong)', n);
         } else if (kind === 'Reimburse / Penggantian Talangan') {
-          // Dompet_Kas = sumber kas perusahaan; Dompet_Tujuan = akun talangan pribadi yang dilunasi.
           addCash(w, -n);
           const owner = PERSONAL_WALLETS[String(t.dompetTujuan || '').trim()];
           if (!owner) result.errors.push(`Tujuan reimburse harus Dompet Pribadi anggota (${t.id || 'transaksi'})`);
@@ -1562,7 +1567,6 @@
         const sisa = hak - wd;
         return `<tr><td><strong>${owner} (${Math.round(PROFIT_SHARES[owner]*100)}%)</strong></td><td class="num">${formatRp(hak)}</td><td class="num">${formatRp(wd)}</td><td class="num" style="color:var(--primary)">${formatRp(sisa)}</td></tr>`;
       }).join('');
-      const advanceRows = Object.entries(lifetime.advances).filter(([,v]) => v !== 0);
       const warning = lifetime.errors.length ? ` Perlu koreksi: ${lifetime.errors.slice(0,3).join('; ')}` : '';
       document.getElementById('profitSubLabel').textContent += ` Talangan belum diganti: ${formatRp(lifetime.totalAdvance)}.${warning}`;
       renderTrendChart();
@@ -1642,6 +1646,7 @@
 
     function selectInputType(type) {
       currentInputType = type;
+      pendingTxRequestId = null;
 
       document.querySelectorAll('.type-btn').forEach(b => { b.className = 'type-btn'; });
       document.getElementById('btnType-' + type).classList.add('active-' + type);
@@ -1709,7 +1714,6 @@
       kat.innerHTML = opts.map(o => `<option value="${o}">${o}</option>`).join('');
     }
 
-    // Perbarui seluruh tampilan (termasuk matriks pelanggan & cek bayar) langsung dari data lokal
     function refreshTransactionViews() {
       populateFilterDropdowns();
       renderSummary();
@@ -1719,68 +1723,85 @@
       renderPaymentCheck();
     }
 
+    function generateTxRequestId() {
+      if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+        return 'TX-' + crypto.randomUUID();
+      }
+      return 'TX-' + Date.now() + '-' + Math.random().toString(36).slice(2, 10);
+    }
+
     async function submitTransaction(e) {
       e.preventDefault();
-      if (!APP_PIN) { openPinModal(); return; }
-
-      const nominal = parseRupiahInput(document.getElementById('txNominal').value);
-      if (nominal <= 0) { showToast('Nominal harus lebih dari Rp 0.'); return; }
-
-      let jenis = '';
-      if (currentInputType === 'pemasukan') jenis = 'Pemasukan (Tagihan Pelanggan)';
-      else if (currentInputType === 'pengeluaran') jenis = 'Pengeluaran Operasional';
-      else if (currentInputType === 'reimburse') jenis = 'Reimburse / Penggantian Talangan';
-      else jenis = document.getElementById('txJenisLain').value;
-
-      const kategori = document.getElementById('txKategori').value;
-      const dompet = document.getElementById('txDompet').value;
-      const pelaksana = document.getElementById('txPelaksana').value;
-      const pemegangUang = document.getElementById('txPemegangUang').value;
-      const tanggal = document.getElementById('txTanggal').value;
-      const metodeTransaksi = document.getElementById('txMetode').value;
-      const rekeningAsal = document.getElementById('txRekeningAsal').value.trim();
-      const rekeningTujuan = document.getElementById('txRekeningTujuan').value.trim();
-      const dompetTujuan = document.getElementById('txDompetTujuan').value;
-      const penerima = document.getElementById('txPenerima').value;
-      const catatan = document.getElementById('txKeterangan').value.trim();
-
-      if (metodeTransaksi === 'Transfer' && (!rekeningAsal || !rekeningTujuan)) {
-        showToast('Isi rekening asal dan rekening tujuan untuk transaksi transfer.');
-        return;
-      }
-      if (currentInputType === 'reimburse' && (!dompetTujuan || !penerima)) {
-        showToast('Pilih dompet tujuan dan penerima reimburse.');
-        return;
-      }
-      if (jenis === 'Pencairan Bagi Hasil' && !penerima) {
-        showToast('Pilih anggota yang menerima pencairan bagi hasil.');
-        return;
-      }
-
-      let keterangan = catatan;
-      let selectedCustomerName = '';
-      let selectedCustomerId = '';
-      if (currentInputType === 'pemasukan') {
-        selectedCustomerId = document.getElementById('txPelanggan').value;
-        const ym = document.getElementById('txBulanTagihan').value;
-        const selectedOption = document.getElementById('txPelanggan').selectedOptions[0];
-        selectedCustomerName = selectedOption ? (selectedOption.dataset.nama || selectedOption.textContent.split(' — ').slice(1).join(' — ').split(' (')[0]) : '';
-        const labelBulan = ym ? formatMonthLabel(ym) : '';
-        const prefix = kategori === 'Pasang Baru (PSB)' ? `PSB ${labelBulan} - ${selectedCustomerName}` : `Tagihan ${labelBulan} - ${selectedCustomerName}`;
-        keterangan = catatan ? `${prefix} [${catatan}]` : prefix;
-      } else if (!keterangan) {
-        keterangan = kategori;
-      }
-
       const btn = document.getElementById('btnSubmitTx');
-      if (btn.dataset.submitting === '1') return;
-      btn.dataset.submitting = '1';
-      btn.disabled = true;
-      const oldText = btn.textContent;
-      btn.textContent = 'Menyimpan ke Google Sheets...';
-      const requestId = 'TX-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);
+
+      // Kunci langsung di baris pertama sebelum validasi maupun proses lain
+      if (isSubmittingTx || (btn && btn.dataset.submitting === '1')) return;
+      isSubmittingTx = true;
+      const oldText = btn ? btn.textContent : 'Simpan';
+      if (btn) {
+        btn.dataset.submitting = '1';
+        btn.disabled = true;
+        btn.textContent = 'Menyimpan...';
+      }
 
       try {
+        if (!APP_PIN) { openPinModal(); return; }
+
+        const nominal = parseRupiahInput(document.getElementById('txNominal').value);
+        if (nominal <= 0) { showToast('Nominal harus lebih dari Rp 0.'); return; }
+
+        let jenis = '';
+        if (currentInputType === 'pemasukan') jenis = 'Pemasukan (Tagihan Pelanggan)';
+        else if (currentInputType === 'pengeluaran') jenis = 'Pengeluaran Operasional';
+        else if (currentInputType === 'reimburse') jenis = 'Reimburse / Penggantian Talangan';
+        else jenis = document.getElementById('txJenisLain').value;
+
+        const kategori = document.getElementById('txKategori').value;
+        const dompet = document.getElementById('txDompet').value;
+        const pelaksana = document.getElementById('txPelaksana').value;
+        const pemegangUang = document.getElementById('txPemegangUang').value;
+        const tanggal = document.getElementById('txTanggal').value;
+        const metodeTransaksi = document.getElementById('txMetode').value;
+        const rekeningAsal = document.getElementById('txRekeningAsal').value.trim();
+        const rekeningTujuan = document.getElementById('txRekeningTujuan').value.trim();
+        const dompetTujuan = document.getElementById('txDompetTujuan').value;
+        const penerima = document.getElementById('txPenerima').value;
+        const catatan = document.getElementById('txKeterangan').value.trim();
+
+        if (metodeTransaksi === 'Transfer' && (!rekeningAsal || !rekeningTujuan)) {
+          showToast('Isi rekening asal dan rekening tujuan untuk transaksi transfer.');
+          return;
+        }
+        if (currentInputType === 'reimburse' && (!dompetTujuan || !penerima)) {
+          showToast('Pilih dompet tujuan dan penerima reimburse.');
+          return;
+        }
+        if (jenis === 'Pencairan Bagi Hasil' && !penerima) {
+          showToast('Pilih anggota yang menerima pencairan bagi hasil.');
+          return;
+        }
+
+        let keterangan = catatan;
+        let selectedCustomerName = '';
+        let selectedCustomerId = '';
+        if (currentInputType === 'pemasukan') {
+          selectedCustomerId = document.getElementById('txPelanggan').value;
+          const ym = document.getElementById('txBulanTagihan').value;
+          const selectedOption = document.getElementById('txPelanggan').selectedOptions[0];
+          selectedCustomerName = selectedOption ? (selectedOption.dataset.nama || selectedOption.textContent.split(' — ').slice(1).join(' — ').split(' (')[0]) : '';
+          const labelBulan = ym ? formatMonthLabel(ym) : '';
+          const prefix = kategori === 'Pasang Baru (PSB)' ? `PSB ${labelBulan} - ${selectedCustomerName}` : `Tagihan ${labelBulan} - ${selectedCustomerName}`;
+          keterangan = catatan ? `${prefix} [${catatan}]` : prefix;
+        } else if (!keterangan) {
+          keterangan = kategori;
+        }
+
+        // Pertahankan requestId yang sama jika mencoba ulang setelah gagal jaringan
+        if (!pendingTxRequestId) {
+          pendingTxRequestId = generateTxRequestId();
+        }
+        const requestId = pendingTxRequestId;
+
         const res = await fetch(APP_URL, {
           method: 'POST',
           headers: { 'Content-Type': 'text/plain;charset=utf-8' },
@@ -1795,14 +1816,17 @@
           })
         });
         const json = await res.json();
+
         if (json.status === 'success') {
-          showToast('Tersimpan: ' + keterangan);
+          pendingTxRequestId = null;
           document.getElementById('txKeterangan').value = '';
           if (currentInputType !== 'pemasukan') document.getElementById('txNominal').value = '';
 
           if (json.duplicateBlocked) {
+            showToast('Transaksi ini sudah tersimpan sebelumnya. Data disinkronkan ulang.');
             await loadData();
           } else if (json.record && Number(json.record.row) >= 2) {
+            showToast('Tersimpan: ' + keterangan);
             ALL_TX.push({
               id: json.record.id,
               status: 'AKTIF',
@@ -1813,7 +1837,6 @@
               bulan: tanggal.slice(0, 7)
             });
 
-            // Perbarui juga totalDibayar pada objek pelanggan lokal agar langsung sinkron
             if (currentInputType === 'pemasukan' && selectedCustomerName) {
               const custObj = CLEAN_CUSTOMERS.find(c => String(c.nama).trim().toUpperCase() === selectedCustomerName.trim().toUpperCase());
               if (custObj) {
@@ -1822,19 +1845,26 @@
             }
 
             refreshTransactionViews();
-            document.getElementById('syncStatus').textContent = `Tersinkron • ${ALL_TX.length} transaksi aktif`; 
+            document.getElementById('syncStatus').textContent = `Tersinkron • ${ALL_TX.length} transaksi aktif`;
           } else {
+            showToast('Tersimpan: ' + keterangan);
             await loadData();
           }
         } else {
+          // Server merespons error validasi/PIN; aman untuk buat requestId baru pada percobaan berikutnya
+          pendingTxRequestId = null;
           showToast(json.message || 'Gagal menyimpan transaksi.');
         }
       } catch (err) {
-        showToast('Gagal mengirim data ke Google Sheets.');
+        // Kegagalan jaringan: pertahankan pendingTxRequestId agar retry tidak menduplikasi transaksi
+        showToast('Koneksi terputus atau timeout. Jika Anda menekan Simpan lagi, sistem akan mencegah transaksi ganda.');
       } finally {
-        delete btn.dataset.submitting;
-        btn.disabled = false;
-        btn.textContent = oldText;
+        isSubmittingTx = false;
+        if (btn) {
+          delete btn.dataset.submitting;
+          btn.disabled = false;
+          btn.textContent = oldText;
+        }
       }
     }
 
@@ -1982,7 +2012,7 @@
         if (json.status === 'success') {
           showToast('Perubahan transaksi berhasil disimpan!');
           closeEditModal();
-          await loadData(); // Muat ulang data mentah; perhitungan dilakukan di browser
+          await loadData();
         } else {
           showToast(json.message || 'Gagal mengedit transaksi.');
         }
@@ -2092,7 +2122,6 @@
       return null;
     }
 
-    // Mesin perhitungan pelanggan berjalan di browser; Google Sheets hanya menyimpan data mentah.
     function monthIndexId(token) {
       const t = String(token || '').toLowerCase().replace(/\./g, '');
       const map = {
@@ -2158,7 +2187,6 @@
       if (linkedId) return linkedId === String(customer.id || '').trim();
       const name = String(customer.nama || '').trim().toUpperCase();
       if (!name) return false;
-      // Fallback hanya untuk transaksi arsip yang belum memiliki relasi ID.
       return desc.includes(name) || desc.includes(String(customer.id || '').toUpperCase());
     }
 
@@ -2288,7 +2316,6 @@
       const target = `${parsed.y}-${String(parsed.m).padStart(2, '0')}`;
       const rules = extractCustomerBillingRules(customer);
 
-      // Status layanan khusus mengalahkan status tagihan, sama seperti tanda manual di matriks lama.
       if (rules.stopFrom && monthKeyCompare(target, rules.stopFrom) >= 0) return 'PUTUS';
       if (rules.freeFrom && monthKeyCompare(target, rules.freeFrom) >= 0) return 'GRATIS';
       if (rules.cutFrom && rules.cutTo && monthKeyCompare(target, rules.cutFrom) >= 0 && monthKeyCompare(target, rules.cutTo) <= 0) return 'CUTI';
@@ -2298,7 +2325,6 @@
         const billingMonth = getTxBillingMonthKey(t);
         return billingMonth && billingMonth.slice(0, 7) === target;
       });
-      // Mengikuti perilaku matriks lama: pembayaran PSB yang diberi bulan tagihan juga tercatat LUNAS.
       if (paid) return 'LUNAS';
       if (rules.start && monthKeyCompare(target, rules.start) < 0) return '-';
 
